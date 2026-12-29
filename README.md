@@ -49,9 +49,11 @@ Replay a binary capture:
 PYTHONPATH=host python -m glove.capture --replay data/<file>.bin
 ```
 
-### Webcam hand tracking
+### Webcam gesture lab
 
-The camera mode estimates hand landmarks and thumb-to-index pinch distance. It adds a heuristic `pinch_level_estimate` label: `strong` for distance <= 0.25, `medium` for <= 0.60, and `weak` above 0.60. A pinch is counted after the strong threshold is met for three consecutive frames, with a small release hysteresis to avoid repeated counts while holding a pinch. Each counted pinch toggles a virtual gripper between `OPEN` and `CLOSE`; the current state is shown in the preview and saved in the `virtual_gripper` CSV column. These labels and counts describe finger closeness only; they are not grip-force measurements and may need tuning for your camera and hand. Install the optional camera packages:
+The camera mode records 21 hand landmarks per detected hand, estimates thumb-to-index pinch distance, counts pinches, and toggles a virtual gripper. Pinch levels describe finger closeness, not grip force.
+
+Install camera and training packages:
 
 ```sh
 python -m pip install -r requirements-camera.txt
@@ -70,7 +72,21 @@ Start the webcam (camera index `0` is usually the built-in camera):
 PYTHONPATH=host python -m glove.capture --camera 0
 ```
 
-Press `q` or `Esc` to stop. Landmark rows and estimated pinch distance are saved to a timestamped CSV in `data/`. Use `--seconds 30` to stop automatically after 30 seconds. If the camera cannot open, check Windows camera permissions and close apps that may already be using it.
+While the preview is open, press `1` to label frames `open_palm`, `2` for `pinch`, `3` for `fist`, or `0` to stop labeling. Hold each pose and move it around a little to collect varied examples. Press `q` or `Esc` to stop. Each session is saved to a timestamped CSV in `data/`.
+
+Train a small Random Forest classifier from labeled CSV files:
+
+```sh
+PYTHONPATH=host python -m glove.capture --train data/camera_*.csv
+```
+
+Run the camera again to see live predictions and confidence:
+
+```sh
+PYTHONPATH=host python -m glove.capture --camera 0
+```
+
+The trained classifier is saved at `models/gesture_classifier.joblib` and loaded automatically in camera mode. A first useful dataset should include several short sessions for every class, with different hand positions and lighting. The model recognizes the three labels you record; the MediaPipe hand landmarker itself is pretrained. If the camera cannot open, check Windows camera permissions and close apps that may already be using it.
 
 Live serial captures are saved under `data/` as `.bin` packet streams with a `.json` summary. See [docs/protocol.md](docs/protocol.md) for the packet format.
 

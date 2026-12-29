@@ -35,7 +35,62 @@ def serial_source(port):
             yield s.read(s.in_waiting or 1)
 
 
-def camera_capture(index, model_path, seconds):
+def landmark_features(points):
+    wrist = points[0]
+    middle_base = points[9]
+    scale = math.hypot(middle_base[0] - wrist[0], middle_base[1] - wrist[1])
+    if scale < 1e-6:
+        return None
+    return [value for x, y, z in points for value in
+            ((x - wrist[0]) / scale, (y - wrist[1]) / scale,
+             (z - wrist[2]) / scale)]
+
+
+def train_gesture_model(csv_paths, classifier_path):
+    try:
+        import joblib
+        from sklearn.ensemble import RandomForestClassifier
+    except ImportError as exc:
+        raise SystemExit("Model training needs scikit-learn. Install with: "
+                         "python -m pip install -r requirements-camera.txt") from exc
+
+    features, labels = [], []
+    counts = {}
+    for filename in csv_paths:
+        path = Path(filename)
+        if not path.is_file():
+            raise SystemExit(f"Training CSV not found: {path}")
+        with path.open(newline="", encoding="utf-8") as source:
+            for row in csv.DictReader(source):
+                label = row.get("gesture_label", "unlabeled")
+                if not label or label == "unlabeled":
+                    continue
+                try:
+                    points = [tuple(float(row[f"landmark_{i}_{axis}"])
+                                    for axis in ("x", "y", "z"))
+                              for i in range(21)]
+                except (KeyError, TypeError, ValueError):
+                    continue
+                vector = landmark_features(points)
+                if vector is not None:
+                    features.append(vector)
+                    labels.append(label)
+                    counts[label] = counts.get(label, 0) + 1
+
+    if len(set(labels)) < 2:
+        raise SystemExit("Need labeled samples from at least two gesture classes. "
+                         "Capture rows by pressing 1=open_palm, 2=pinch, or 3=fist.")
+    model = RandomForestClassifier(n_estimators=200, class_weight="balanced",
+                                   random_state=42, n_jobs=-1)
+    model.fit(features, labels)
+    destination = Path(classifier_path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    joblib.dump({"feature_version": 1, "model": model}, destination)
+    print({"training_rows": len(labels), "classes": counts,
+           "classifier": str(destination)})
+
+
+def camera_capture(index, model_path, seconds, classifier_path=None):
     try:
         import cv2
         import mediapipe as mp
@@ -47,6 +102,19 @@ def camera_capture(index, model_path, seconds):
     if not model.is_file():
         raise SystemExit(f"Hand landmark model not found: {model}. "
                          "Download the model as described in README.md.")
+
+    classifier = None
+    if classifier_path:
+        classifier_file = Path(classifier_path)
+        if classifier_file.is_file():
+            try:
+                import joblib
+            except ImportError as exc:
+                raise SystemExit("Install camera dependencies with requirements-camera.txt") from exc
+            bundle = joblib.load(classifier_file)
+            if bundle.get("feature_version") != 1:
+                raise SystemExit(f"Unsupported gesture classifier: {classifier_file}")
+            classifier = bundle["model"]
 
     capture = cv2.VideoCapture(index, cv2.CAP_DSHOW if hasattr(cv2, "CAP_DSHOW") else 0)
     if not capture.isOpened():
@@ -60,7 +128,8 @@ def camera_capture(index, model_path, seconds):
     landmarker_options = mp.tasks.vision.HandLandmarkerOptions(
         base_options=options, running_mode=mp.tasks.vision.RunningMode.VIDEO,
         num_hands=2)
-    header = ["time_ms", "hand", "pinch_distance_norm", "pinch_level_estimate",
+    header = ["time_ms", "hand", "gesture_label", "model_prediction",
+              "prediction_confidence", "pinch_distance_norm", "pinch_level_estimate",
               "pinch_count", "virtual_gripper"] + [
         f"landmark_{i}_{axis}" for i in range(21) for axis in ("x", "y", "z")]
     started = time.monotonic()
@@ -69,6 +138,7 @@ def camera_capture(index, model_path, seconds):
     gripper_closed = False
     pinch_states = {}
     frame_number = 0
+    gesture_label = "unlabeled"
     try:
         with mp.tasks.vision.HandLandmarker.create_from_options(landmarker_options) as tracker, \
                 path.open("w", newline="", encoding="utf-8") as output:
@@ -101,6 +171,15 @@ def camera_capture(index, model_path, seconds):
                     handedness = "unknown"
                     if hand_i < len(result.handedness) and result.handedness[hand_i]:
                         handedness = result.handedness[hand_i][0].category_name
+                    points = [(point.x, point.y, point.z) for point in landmarks]
+                    prediction, confidence = "", ""
+                    if classifier:
+                        vector = landmark_features(points)
+                        if vector is not None:
+                            probabilities = classifier.predict_proba([vector])[0]
+                            best = int(probabilities.argmax())
+                            prediction = str(classifier.classes_[best])
+                            confidence = f"{probabilities[best]:.3f}"
                     state = pinch_states.setdefault(handedness, {
                         "active": False, "close_frames": 0, "open_frames": 0,
                         "last_seen": frame_number})
@@ -121,14 +200,19 @@ def camera_capture(index, model_path, seconds):
                         state["close_frames"] = 0
                         state["open_frames"] = 0
                     gripper_command = "CLOSE" if gripper_closed else "OPEN"
-                    writer.writerow([timestamp_ms, handedness, f"{pinch:.5f}", pinch_level,
-                                     pinch_count, gripper_command] + [
+                    writer.writerow([timestamp_ms, handedness, gesture_label, prediction,
+                                     confidence, f"{pinch:.5f}", pinch_level, pinch_count,
+                                     gripper_command] + [
                         value for point in landmarks for value in
                         (f"{point.x:.6f}", f"{point.y:.6f}", f"{point.z:.6f}")])
                     rows += 1
                     cv2.putText(frame, f"{handedness} pinch={pinch_level} | count={pinch_count}",
                                 (20, 35 + hand_i * 30), cv2.FONT_HERSHEY_SIMPLEX,
                                 0.7, (0, 255, 0), 2)
+                    if prediction:
+                        cv2.putText(frame, f"model: {prediction} ({confidence})",
+                                    (20, 65 + hand_i * 30), cv2.FONT_HERSHEY_SIMPLEX,
+                                    0.65, (255, 200, 0), 2)
                     for a, b in ((0, 1), (1, 2), (2, 3), (3, 4), (0, 5), (5, 6),
                                  (6, 7), (7, 8), (5, 9), (9, 10), (10, 11), (11, 12),
                                  (9, 13), (13, 14), (14, 15), (15, 16), (13, 17),
@@ -152,11 +236,23 @@ def camera_capture(index, model_path, seconds):
                             cv2.FONT_HERSHEY_SIMPLEX, 0.7, gripper_color, 2)
                 cv2.putText(frame, f"Total pinches: {pinch_count}", (20, 125),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
-                cv2.putText(frame, "Q or Esc: stop", (20, frame.shape[0] - 20),
+                cv2.putText(frame, f"Training label: {gesture_label}", (20, 155),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2)
+                cv2.putText(frame, "1=open palm  2=pinch  3=fist  0=unlabeled  Q=stop",
+                            (20, frame.shape[0] - 20),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
                 cv2.imshow("GloveMotion Lab - Camera Tracking", frame)
                 output.flush()
-                if cv2.waitKey(1) & 0xFF in (ord("q"), 27):
+                key = cv2.waitKey(1) & 0xFF
+                if key == ord("1"):
+                    gesture_label = "open_palm"
+                elif key == ord("2"):
+                    gesture_label = "pinch"
+                elif key == ord("3"):
+                    gesture_label = "fist"
+                elif key == ord("0"):
+                    gesture_label = "unlabeled"
+                elif key in (ord("q"), 27):
                     break
     finally:
         capture.release()
@@ -174,15 +270,22 @@ def main():
     src.add_argument("--replay")
     src.add_argument("--camera", type=int, metavar="INDEX",
                      help="capture hand landmarks from a webcam (usually index 0)")
+    src.add_argument("--train", nargs="+", metavar="CSV",
+                     help="train a gesture classifier from labeled camera CSV files")
     ap.add_argument("--model", default="models/hand_landmarker.task",
                     help="MediaPipe Hand Landmarker .task model path")
+    ap.add_argument("--classifier", default="models/gesture_classifier.joblib",
+                    help="gesture classifier path for training or live prediction")
     ap.add_argument("--sensors", type=int, default=5)
     ap.add_argument("--seconds", type=float)
     ap.add_argument("--view", action="store_true")
     args = ap.parse_args()
 
     if args.camera is not None:
-        camera_capture(args.camera, args.model, args.seconds)
+        camera_capture(args.camera, args.model, args.seconds, args.classifier)
+        return
+    if args.train:
+        train_gesture_model(args.train, args.classifier)
         return
 
     parser, count, start, shown = Parser(), 0, time.monotonic(), 0
