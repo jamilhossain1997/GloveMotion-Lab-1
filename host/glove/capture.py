@@ -154,7 +154,7 @@ def camera_capture(index, model_path, seconds):
                             cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
                 cv2.putText(frame, "Q or Esc: stop", (20, frame.shape[0] - 20),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
-                cv2.imshow("Glove camera tracking", frame)
+                cv2.imshow("GloveMotion Lab - Camera Tracking", frame)
                 output.flush()
                 if cv2.waitKey(1) & 0xFF in (ord("q"), 27):
                     break

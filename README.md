@@ -1,4 +1,4 @@
-# Glove
+# GloveMotion Lab
 
 A personal wearable sensing prototype for exploring how human motion and contact data can be collected for robotics model training. The project pairs finger orientation measurements from IMUs with grip pressure readings from an FSR400 sensor, then streams timestamped packets to a host computer for capture and inspection.
 
